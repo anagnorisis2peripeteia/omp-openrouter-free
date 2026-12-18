@@ -1,9 +1,9 @@
 {
   "name": "omp-openrouter-free",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Track and guard OpenRouter's daily free requests in omp",
   "type": "module",
-  "files": ["index.ts"],
+  "files": ["index.ts", "tern"],
   "omp": { "extensions": ["./index.ts"] },
   "scripts": { "test": "bun test test/quota.test.ts" },
   "devDependencies": {

@@ -1,0 +1,146 @@
+name: Compatibility
+
+on:
+  schedule:
+    - cron: '29 4 * * *'
+  push:
+    branches: [main, 'compat/**', 'update/**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      native_ref:
+        description: 'Optional compat/... branch in anagnorisis2peripeteia/oh-my-pi'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    name: Versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      npm_version: ${{ steps.resolve.outputs.npm_version }}
+      upstream_sha: ${{ steps.resolve.outputs.upstream_sha }}
+      native_sha: ${{ steps.resolve.outputs.native_sha }}
+    steps:
+      - name: Resolve public versions
+        id: resolve
+        shell: bash
+        env:
+          NATIVE_REF: ${{ inputs.native_ref || (github.event_name == 'push' && startsWith(github.ref_name, 'compat/') && github.ref_name) || 'feat/openrouter-free' }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_REF" == feat/openrouter-free || "$NATIVE_REF" == compat/* ]]
+          git check-ref-format --branch "$NATIVE_REF" >/dev/null
+          native_sha="$(git ls-remote https://github.com/anagnorisis2peripeteia/oh-my-pi.git "refs/heads/$NATIVE_REF" | cut -f1)"
+          [[ "$native_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "native_sha=$native_sha" >> "$GITHUB_OUTPUT"
+          npm_version="$(npm view @oh-my-pi/pi-coding-agent@latest version)"
+          upstream_sha="$(git ls-remote https://github.com/can1357/oh-my-pi.git refs/heads/main | cut -f1)"
+          [[ "$npm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]
+          [[ "$upstream_sha" =~ ^[0-9a-f]{40}$ ]]
+          printf 'npm_version=%s\nupstream_sha=%s\n' "$npm_version" "$upstream_sha" >> "$GITHUB_OUTPUT"
+
+  extension:
+    name: Extension ${{ needs.versions.outputs.npm_version }}
+    needs: versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Install resolved published omp types without changing the repository
+        shell: bash
+        env:
+          NPM_VERSION: ${{ needs.versions.outputs.npm_version }}
+        run: |
+          set -euo pipefail
+          jq '.devDependencies |= with_entries(if (.key | startswith("@oh-my-pi/")) then .value = env.NPM_VERSION else . end) | .devDependencies["typescript"] = "5.9.3" | .devDependencies["@types/bun"] = "1.4.5"' package.json > "$RUNNER_TEMP/package.json"
+          mv "$RUNNER_TEMP/package.json" package.json
+          bun install --ignore-scripts --minimum-release-age=0
+      - name: Test quota and typecheck extension
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          (set -e; bun test test/quota.test.ts; ./node_modules/.bin/tsc --noEmit --skipLibCheck --target esnext --module esnext --moduleResolution bundler --types bun index.ts) 2>&1 | tee "$RUNNER_TEMP/compat.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            message="$(head -c 2500 "$RUNNER_TEMP/compat.log")"
+            message="${message//'%'/'%25'}"
+            message="${message//$'\r'/'%0D'}"
+            message="${message//$'\n'/'%0A'}"
+            printf '::error title=Extension compatibility::%s\n' "$message"
+          fi
+          exit "$status"
+
+  native:
+    name: Native ${{ needs.versions.outputs.upstream_sha }} ${{ needs.versions.outputs.native_sha }}
+    needs: versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: anagnorisis2peripeteia/oh-my-pi
+          ref: ${{ needs.versions.outputs.native_sha }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Merge resolved upstream main locally
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ needs.versions.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name 'Compatibility CI'
+          git config user.email 'compatibility-ci@users.noreply.github.com'
+          git remote add upstream https://github.com/can1357/oh-my-pi.git
+          git fetch upstream --no-tags "$UPSTREAM_SHA"
+          git cat-file -e "$UPSTREAM_SHA^{commit}"
+          git merge --no-edit "$UPSTREAM_SHA"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: Install workspace and published Linux addon
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          mkdir -p packages/natives/native
+          tarball="$(npm view @oh-my-pi/pi-natives-linux-x64@latest dist.tarball)"
+          curl -fsSL --retry 3 "$tarball" | tar -xz -C "$RUNNER_TEMP"
+          for addon in pi_natives.linux-x64.node pi_natives.linux-x64-baseline.node; do
+            if [ -f "$RUNNER_TEMP/package/$addon" ]; then
+              cp "$RUNNER_TEMP/package/$addon" packages/natives/native/pi_natives.linux-x64.node
+              exit 0
+            fi
+          done
+          echo 'Published Linux addon missing' >&2
+          exit 1
+      - name: Check generated compatibility rules
+        run: |
+          bun run gen:compat
+          git diff --exit-code -- packages/catalog/src/compat/rules.json
+      - name: Test merged native feature
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          bun test packages/ai/test/openrouter-usage.test.ts 2>&1 | tee "$RUNNER_TEMP/compat.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            message="$(head -c 2500 "$RUNNER_TEMP/compat.log")"
+            message="${message//'%'/'%25'}"
+            message="${message//$'\r'/'%0D'}"
+            message="${message//$'\n'/'%0A'}"
+            printf '::error title=Native compatibility::%s\n' "$message"
+          fi
+          exit "$status"

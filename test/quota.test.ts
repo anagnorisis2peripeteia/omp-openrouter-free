@@ -3,10 +3,11 @@ import extension from "../index";
 
 type Adapter = {
   fetchUsage: (
-    args: { provider: string; credential: typeof credential },
-    ctx: { fetch: () => Promise<Response> },
+    args: { provider: string; credential: typeof credential; signal?: AbortSignal },
+    ctx: { fetch: (url: string, init: RequestInit) => Promise<Response> },
   ) => Promise<{
     fetchedAt: number;
+    metadata?: { balanceUsd: number };
     limits: { amount: unknown; window: { resetsAt: number } }[];
   } | null>;
 };
@@ -76,12 +77,21 @@ async function aborted(provider: string, id: string, reports: Report[], credenti
 
 test("OpenRouter uses request counts, not credit amounts, and resets at UTC midnight", async () => {
   const { adapter } = setup();
+  let calls = 0;
   const fetchUsage = (data: object) =>
     adapter.fetchUsage(
       { provider: "openrouter", credential },
-      { fetch: async () => Response.json({ data }) },
+      {
+        fetch: async (url) => {
+          calls++;
+          if (url === "https://openrouter.ai/api/v1/credits")
+            return Response.json({ data: { total_credits: 10, total_usage: 3 } });
+          return Response.json({ data });
+        },
+      },
     );
   expect(await fetchUsage({ limit: 100, usage: 100, limit_remaining: 0 })).toBeNull();
+  expect(calls).toBe(1);
   const result = await fetchUsage({
     limit: 100,
     usage: 100,
@@ -89,6 +99,8 @@ test("OpenRouter uses request counts, not credit amounts, and resets at UTC midn
     free_model_daily_requests: { limit: 50, used: 12 },
   });
   if (!result) throw new Error("Expected a request quota report");
+  expect(calls).toBe(3);
+  expect(result.metadata?.balanceUsd).toBe(7);
   expect(result.limits[0].amount).toMatchObject({
     used: 12,
     limit: 50,
@@ -99,6 +111,83 @@ test("OpenRouter uses request counts, not credit amounts, and resets at UTC midn
   expect(result.limits[0].window.resetsAt).toBe(
     Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1),
   );
+});
+
+test("account balance includes zero and negative values, not the per-key cap", async () => {
+  const { adapter } = setup();
+  for (const [credits, usage, expected] of [
+    [10, 10, 0],
+    [5, 8, -3],
+  ]) {
+    const requests: { url: string; init: RequestInit }[] = [];
+    const result = await adapter.fetchUsage(
+      { provider: "openrouter", credential },
+      {
+        fetch: async (url, init) => {
+          requests.push({ url, init });
+          return Response.json({
+            data: url.endsWith("/key")
+              ? { limit: 999, usage: 1, free_model_daily_requests: { limit: 50, used: 12 } }
+              : { total_credits: credits, total_usage: usage },
+          });
+        },
+      },
+    );
+    expect(result?.metadata?.balanceUsd).toBe(expected);
+    expect(requests.map(({ url }) => url)).toEqual([
+      "https://openrouter.ai/api/v1/key",
+      "https://openrouter.ai/api/v1/credits",
+    ]);
+    expect(requests[1].init.headers).toBe(requests[0].init.headers);
+    expect(requests[1].init.headers).toEqual({ Authorization: "Bearer fake" });
+    expect(requests[1].init.redirect).toBe("error");
+  }
+});
+
+test("optional balance failures and invalid data preserve the free quota", async () => {
+  const { adapter } = setup();
+  for (const balance of [
+    new Response(null, { status: 403 }),
+    Response.json({ data: { total_credits: "10", total_usage: 3 } }),
+    new Response('{"data":{"total_credits":1e999,"total_usage":3}}'),
+    Response.json({ data: { total_credits: 10, total_usage: null } }),
+    new Response("{", { headers: { "content-type": "application/json" } }),
+    null,
+  ]) {
+    const result = await adapter.fetchUsage(
+      { provider: "openrouter", credential },
+      {
+        fetch: async (url) => {
+          if (url.endsWith("/key"))
+            return Response.json({ data: { free_model_daily_requests: { limit: 50, used: 12 } } });
+          if (balance === null) throw new Error("credits unavailable");
+          return balance;
+        },
+      },
+    );
+    expect(result?.limits[0].amount).toMatchObject({ used: 12, limit: 50 });
+    expect(result?.metadata?.balanceUsd).toBeUndefined();
+  }
+});
+
+test("parent cancellation interrupts the optional balance request", async () => {
+  const { adapter } = setup();
+  const controller = new AbortController();
+  const cancelled = new Error("cancelled");
+  await expect(
+    adapter.fetchUsage(
+      { provider: "openrouter", credential, signal: controller.signal },
+      {
+        fetch: async (url, init) => {
+          if (url.endsWith("/key"))
+            return Response.json({ data: { free_model_daily_requests: { limit: 50, used: 12 } } });
+          expect(init.signal).not.toBe(controller.signal);
+          controller.abort(cancelled);
+          throw init.signal?.reason;
+        },
+      },
+    ),
+  ).rejects.toBe(cancelled);
 });
 
 test("only affected models are stopped by exhausted quota", async () => {

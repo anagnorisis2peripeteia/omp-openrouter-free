@@ -24,8 +24,9 @@ const openRouter: UsageProvider = {
   async fetchUsage({ provider, credential, baseUrl, signal }, ctx) {
     if (!credential.apiKey || (baseUrl && URL.parse(baseUrl)?.origin !== ORIGIN)) return null;
     const fetchedAt = Date.now();
+    const headers = { Authorization: `Bearer ${credential.apiKey}` };
     const response = await ctx.fetch(`${ORIGIN}/api/v1/key`, {
-      headers: { Authorization: `Bearer ${credential.apiKey}` },
+      headers,
       redirect: "error",
       signal,
     });
@@ -43,9 +44,37 @@ const openRouter: UsageProvider = {
     if (remaining !== undefined && remaining !== left) return null;
     const amount = buildUsageAmount({ used, limit, remaining: left, unit: "requests" });
     const resetsAt = (Math.floor(fetchedAt / DAY_MS) + 1) * DAY_MS;
+    let metadata: { balanceUsd: number } | undefined;
+    try {
+      const balanceSignal = AbortSignal.timeout(2500);
+      const creditsResponse = await ctx.fetch(`${ORIGIN}/api/v1/credits`, {
+        headers,
+        redirect: "error",
+        signal: signal ? AbortSignal.any([signal, balanceSignal]) : balanceSignal,
+      });
+      if (creditsResponse.ok) {
+        const credits: unknown = await creditsResponse.json();
+        if (isRecord(credits) && isRecord(credits.data)) {
+          const { total_credits, total_usage } = credits.data;
+          if (
+            typeof total_credits === "number" &&
+            Number.isFinite(total_credits) &&
+            typeof total_usage === "number" &&
+            Number.isFinite(total_usage)
+          ) {
+            const balanceUsd = total_credits - total_usage;
+            if (Number.isFinite(balanceUsd)) metadata = { balanceUsd };
+          }
+        }
+      }
+    } catch {
+      // Account balance is optional; a failed credits request must not hide a valid quota.
+    }
+    signal?.throwIfAborted();
     return {
       provider,
       fetchedAt,
+      ...(metadata && { metadata }),
       limits: [
         {
           id: DAILY,

@@ -1,8 +1,8 @@
--- Use the quota omp will enforce, not another key or OpenRouter's paid credit balance.
+-- The meter tracks only free requests. Account credit is a separate readout.
 local DAY = 86400
 local command = "plugin.openrouter-usage.refresh"
 local view = { text = "OR …", command = command }
-local quota, expires, lastCSS
+local quota, balance, expires, lastCSS
 local pending, nextPoll = false, 0
 
 local function reset(now)
@@ -24,6 +24,10 @@ local function daily(output, now)
 			or type(a.used) ~= "number" or a.used < 0 or a.used % 1 ~= 0
 			or a.remaining ~= math.max(0, a.limit - a.used) then return end
 		found = a
+	end
+	local usd = type(report.metadata) == "table" and report.metadata.balanceUsd
+	if type(usd) == "number" and math.abs(usd) < math.huge then
+		return found, string.format(if usd < 0 then "-$%.2f" else "$%.2f", math.abs(usd))
 	end
 	return found
 end
@@ -53,6 +57,14 @@ local function update(now)
 #widgetbar .wg[data-widget='openrouter-usage/usage'] .wg-v::after {
   content:'%d/%d'; position:absolute; top:0; right:0; height:14px; font-size:11px; color:var(--t3);
 }]], color, width, fill, math.min(100, used), math.min(100, used), elapsed, quota.used, quota.limit)
+		if balance then
+			view.title ..= "\nAccount credit: " .. balance .. " USD remaining"
+			css ..= string.format([[
+#widgetbar .wg[data-widget='openrouter-usage/usage']::after {
+  content:'%s'; flex:none; margin-left:8px; padding-left:8px; border-left:1px solid #86869960;
+  font-size:11px; line-height:14px; color:var(--t1); font-variant-numeric:tabular-nums;
+}]], balance)
+		end
 	end
 	if css ~= lastCSS then tern.css("pace", css); lastCSS = css end
 	tern.chrome.refresh()
@@ -65,7 +77,8 @@ local function poll()
 	local function received(result)
 		pending = false
 		local now = os.time()
-		quota = if result and result.status == 0 then daily(result.stdout, now) else nil
+		quota, balance = nil, nil
+		if result and result.status == 0 then quota, balance = daily(result.stdout, now) end
 		expires = reset(now)
 		nextPoll = math.min(now + 300, expires)
 		update(now)
